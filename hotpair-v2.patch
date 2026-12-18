@@ -1,0 +1,256 @@
+diff --git a/bolt/include/bolt/Core/BinaryFunction.h b/bolt/include/bolt/Core/BinaryFunction.h
+--- a/bolt/include/bolt/Core/BinaryFunction.h
++++ b/bolt/include/bolt/Core/BinaryFunction.h
+@@ -2581,7 +2581,9 @@
+   /// while the second successor - false/fall-through branch.
+   ///
+   /// When we reverse the branch condition, the CFG is updated accordingly.
+-  void fixBranches(const BranchLivenessInfo *BLI = nullptr);
++  /// Only the branch fixup pass opts into profile-guided x86-64 branch pairs.
++  void fixBranches(const BranchLivenessInfo *BLI = nullptr,
++                   bool OptimizeHotPairs = false, bool PrintHotPairs = false);
+ 
+   /// Mark function as finalized. No further optimizations are permitted.
+   void setFinalized() { CurrentState = State::CFG_Finalized; }
+diff --git a/bolt/lib/Core/BinaryFunction.cpp b/bolt/lib/Core/BinaryFunction.cpp
+--- a/bolt/lib/Core/BinaryFunction.cpp
++++ b/bolt/lib/Core/BinaryFunction.cpp
+@@ -74,6 +74,22 @@
+ extern HeatmapModeKind HeatmapMode;
+ extern bool processAllFunctions();
+ 
++static cl::opt<bool> HotPair80(
++    "x86-hot-pair-80", cl::desc("test an 80 percent hot-pair threshold"),
++    cl::init(false), cl::Hidden, cl::cat(BoltOptCategory));
++
++static cl::opt<bool> HotPairConsensus(
++    "x86-hot-pair-consensus",
++    cl::desc("require two corroborating profiles for each x86-64 hot pair"),
++    cl::init(false), cl::Hidden, cl::cat(BoltOptCategory));
++
++// Pilot input from the same ELF. Values are decimal counts, not decisions.
++// Order: function address, BB, taken, other, primary N/U, second N/U, third N/U.
++static cl::list<std::string> HotPairSamples(
++    "x86-hot-pair-samples",
++    cl::desc("one slash-separated record of offsets and counts per site"),
++    cl::ZeroOrMore, cl::Hidden, cl::cat(BoltOptCategory));
++
+ static cl::opt<bool> CheckEncoding(
+     "check-encoding",
+     cl::desc("perform verification of LLVM instruction encoding/decoding. "
+@@ -3665,7 +3681,61 @@
+   return true;
+ }
+ 
+-void BinaryFunction::fixBranches(const BranchLivenessInfo *BLI) {
++static bool hasHotPairShare(uint64_t N, uint64_t U) {
++  return U >= N - N / (opts::HotPair80 ? 5 : 10);
++}
++
++// Count the edge to the same physical target even if another layout inverts
++// its condition. Reject missing, duplicated, malformed and weak evidence.
++static StringRef checkHotPairSamples(StringRef Key) {
++  bool Found = false;
++  for (const std::string &Record : opts::HotPairSamples) {
++    StringRef Rest(Record);
++    if (!Rest.consume_front(Key))
++      continue;
++    if (Found)
++      return "duplicate";
++    Found = true;
++    SmallVector<StringRef, 4> Values;
++    Rest.split(Values, '/');
++    if (Values.size() != 4)
++      return "malformed";
++    for (unsigned I : {0u, 2u}) {
++      uint64_t N, U;
++      if (Values[I].getAsInteger(10, N) ||
++          Values[I + 1].getAsInteger(10, U) ||
++          N == BinaryBasicBlock::COUNT_NO_PROFILE || U > N)
++        return "malformed";
++      if (N < 1000 || !hasHotPairShare(N, U))
++        return "disagree";
++    }
++  }
++  if (!Found)
++    return "missing";
++  return {};
++}
++
++// A residual Jcc/JMP pair executes N + U branch instructions. Inverting
++// the condition and exchanging the targets costs N + T on the same input.
++// Return an empty reason only for a hot, strongly skewed, consistent pair.
++static StringRef hotPairSkipReason(const BinaryFunction &BF,
++                                   const BinaryBasicBlock &BB, uint64_t N,
++                                   uint64_t T, uint64_t U) {
++  if (!BF.hasValidProfile() || BF.hasInferredProfile() || !BB.hasProfile() ||
++      T == BinaryBasicBlock::COUNT_NO_PROFILE ||
++      U == BinaryBasicBlock::COUNT_NO_PROFILE)
++    return "invalid-profile";
++  if (T > N || U != N - T)
++    return "inconsistent";
++  if (N < 1000)
++    return "cold";
++  if (!hasHotPairShare(N, U))
++    return "low-share";
++  return {};
++}
++
++void BinaryFunction::fixBranches(const BranchLivenessInfo *BLI,
++                                 bool OptimizeHotPairs, bool PrintHotPairs) {
+   assert(isSimple() && "Expected function with valid CFG.");
+ 
+   auto &MIB = BC.MIB;
+@@ -3766,8 +3836,52 @@
+         // a long conditional branch. For unconditional branch, the difference
+         // is 3 bytes.
+         if (BB->getFragmentNum() != TSuccessor->getFragmentNum() &&
+-            BB->getFragmentNum() == FSuccessor->getFragmentNum())
++            BB->getFragmentNum() == FSuccessor->getFragmentNum()) {
+           swapSuccessors();
++        } else if ((OptimizeHotPairs || PrintHotPairs) &&
++                   BC.TheTriple->getArch() == Triple::x86_64 &&
++                   TSuccessor != NextBB && !BB->hasJumpTable() &&
++                   !BB->isLandingPad() &&
++                   BB->getFragmentNum() == TSuccessor->getFragmentNum() &&
++                   BB->getFragmentNum() == FSuccessor->getFragmentNum() &&
++                   MIB->isConditionalBranch(*CondBranch) &&
++                   !MIB->isUnsupportedInstruction(*CondBranch) &&
++                   !MIB->isTailCall(*CondBranch) &&
++                   !MIB->isDynamicBranch(*CondBranch) &&
++                   MIB->isReversibleBranch(*CondBranch)) {
++          // Neither successor can fall through. The unconditional branch
++          // will be rebuilt below from the (possibly exchanged) successor.
++          const uint64_t N = BB->getExecutionCount();
++          const uint64_t T = BB->getTakenBranchInfo().Count;
++          const uint64_t U = BB->getFallthroughBranchInfo().Count;
++          StringRef Reason = hotPairSkipReason(*this, *BB, N, T, U);
++          std::string Key;
++          if (Reason.empty() && (PrintHotPairs || opts::HotPairConsensus)) {
++            raw_string_ostream OS(Key);
++            OS << getAddress() << '/' << BB->getInputOffset() << '/'
++               << TSuccessor->getInputOffset() << '/'
++               << FSuccessor->getInputOffset() << '/' << N << '/' << U << '/';
++          }
++          if (Reason.empty() && opts::HotPairConsensus)
++            Reason = checkHotPairSamples(Key);
++          if (Reason.empty() && OptimizeHotPairs && !swapSuccessors())
++            Reason = "not-reversible";
++
++          if (PrintHotPairs) {
++            auto &OS = BC.outs();
++            OS << "HOTPAIR fn=" << getPrintName() << " bb=" << BB->getName();
++            if (Reason != "invalid-profile")
++              OS << " N=" << N << " T=" << T << " U=" << U;
++            if (Reason.empty())
++              OS << " status=" << (OptimizeHotPairs ? "swapped" : "candidate")
++                 << " estimated_saved=" << U - T;
++            else
++              OS << " status=" << Reason;
++            if (!Key.empty())
++              OS << " site=" << Key;
++            OS << '\n';
++          }
++        }
+       }
+ 
+       BB->addBranchInstruction(FSuccessor);
+diff --git a/bolt/lib/Passes/BinaryPasses.cpp b/bolt/lib/Passes/BinaryPasses.cpp
+--- a/bolt/lib/Passes/BinaryPasses.cpp
++++ b/bolt/lib/Passes/BinaryPasses.cpp
+@@ -135,6 +135,16 @@
+   return false;
+ }
+ 
++static cl::opt<bool> X86HotBranchPairs(
++    "x86-hot-branch-pairs",
++    cl::desc("favor the frequent target of remaining x86-64 branch pairs"),
++    cl::init(false), cl::cat(BoltOptCategory));
++
++static cl::opt<bool> PrintX86HotPairs(
++    "print-x86-hot-pairs",
++    cl::desc("report candidate x86-64 branch pairs during branch fixup"),
++    cl::init(false), cl::Hidden, cl::cat(BoltOptCategory));
++
+ static cl::opt<bool> MinBranchClusters(
+     "min-branch-clusters",
+     cl::desc("use a modified clustering algorithm geared towards minimizing "
+@@ -613,12 +623,12 @@
+       continue;
+ 
+     if (!RA || !needsBranchLiveness(BF)) {
+-      BF.fixBranches();
++      BF.fixBranches(nullptr, opts::X86HotBranchPairs, opts::PrintX86HotPairs);
+       continue;
+     }
+ 
+     BranchLivenessInfo BLI = computeBranchLiveness(BF, *RA);
+-    BF.fixBranches(&BLI);
++    BF.fixBranches(&BLI, opts::X86HotBranchPairs, opts::PrintX86HotPairs);
+   }
+   return Error::success();
+ }
+diff --git a/bolt/test/X86/hot-branch-pairs.s b/bolt/test/X86/hot-branch-pairs.s
+new file mode 100644
+--- /dev/null
++++ b/bolt/test/X86/hot-branch-pairs.s
+@@ -0,0 +1,59 @@
++## With neither target adjacent, only a strongly favored second edge
++## should reverse the condition. Both targets must remain reachable.
++# REQUIRES: system-linux
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-linux-gnu %s -o %t.o
++# RUN: link_fdata %s %t.o %t.fdata
++# RUN: llvm-strip --strip-unneeded %t.o
++# RUN: %clang %cflags %t.o -o %t.exe -Wl,-q
++# RUN: llvm-bolt %t.exe -o %t.off --data %t.fdata --reorder-blocks=none
++# RUN: llvm-bolt %t.exe -o %t.on --data %t.fdata --reorder-blocks=none \
++# RUN:   --x86-hot-branch-pairs --print-x86-hot-pairs | FileCheck %s --check-prefix=LOG
++# RUN: llvm-bolt %t.exe -o %t.none --reorder-blocks=none --x86-hot-branch-pairs
++# RUN: llvm-objdump -d --no-show-raw-insn %t.off | FileCheck %s --check-prefix=OLD
++# RUN: llvm-objdump -d --no-show-raw-insn %t.none | FileCheck %s --check-prefix=OLD
++# RUN: llvm-objdump -d --no-show-raw-insn %t.on | FileCheck %s --check-prefix=NEW
++# RUN: llvm-bolt %t.exe -o %t.guarded --data %t.fdata --reorder-blocks=none \
++# RUN:   --x86-hot-branch-pairs --x86-hot-pair-consensus --print-x86-hot-pairs \
++# RUN:   | FileCheck %s --check-prefix=GUARD
++# RUN: llvm-objdump -d --no-show-raw-insn %t.guarded | FileCheck %s --check-prefix=OLD
++
++# GUARD: HOTPAIR fn=main bb={{.*}} N=1000 T=100 U=900 status=missing
++# LOG: HOTPAIR fn=main bb={{.*}} N=1000 T=100 U=900 status=swapped estimated_saved=800
++# OLD-LABEL: <main>:
++# OLD: testl %edi, %edi
++# OLD-NEXT: {{.*}} je {{.*}} <main+0x11>
++# OLD-NEXT: {{.*}} jmp {{.*}} <main+0x17>
++# NEW-LABEL: <main>:
++# NEW: testl %edi, %edi
++# NEW-NEXT: {{.*}} jne {{.*}} <main+0x17>
++# NEW-NEXT: {{.*}} jmp {{.*}} <main+0x11>
++
++  .text
++  .globl main
++  .type main,@function
++main:
++# FDATA: 0 [unknown] 0 1 main 0 0 1001
++  cmpl $2, %edi
++first:
++  je third
++# FDATA: 1 main #first# 1 main #third# 0 1
++# FDATA: 1 main #first# 1 main #pair# 0 1000
++pair:
++  testl %edi, %edi
++cond:
++  je zero
++# FDATA: 1 main #cond# 1 main #zero# 0 100
++jump:
++  jmp other
++# FDATA: 1 main #jump# 1 main #other# 0 900
++third:
++  movl $37, %eax
++  retq
++zero:
++  movl $11, %eax
++  retq
++other:
++  movl $23, %eax
++  retq
++  .size main, .-main
++  .section .note.GNU-stack,"",@progbits
